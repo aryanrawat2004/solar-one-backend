@@ -1,0 +1,13 @@
+{
+  "name": "solar-one-backend",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "dev": "node --watch --env-file-if-exists=.env server.mjs",
+    "start": "node --env-file-if-exists=.env server.mjs",
+    "build": "node --check server.mjs && node --check invite-redirect.mjs",
+    "invite:redirect": "node --env-file-if-exists=.env invite-redirect.mjs"
+  }
+}
