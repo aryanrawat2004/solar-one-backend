@@ -1,14 +1,20 @@
 import { createServer } from "node:http";
+import { randomBytes, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 const apiPrefix = "/api/solar-one";
 const sessionName = "solar_one_session";
 const applications = "/rest/v1/solar_one_applications";
+const documentsTable = "/rest/v1/solar_one_documents";
 const projection = "id,full_name,phone,position,submitted_at";
 const bodyLimit = 8192;
 const photoLimit = 2 * 1024 * 1024;
+const documentLimit = 3 * 1024 * 1024;
 const applicationPath = /^\/api\/solar-one\/applications\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(\/photo)?$/i;
+const documentPath = /^\/api\/solar-one\/applications\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\/documents\/(marksheet_10|marksheet_12|aadhaar_front|aadhaar_back|pan_card)$/i;
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
+const pdfSignature = Buffer.from("%PDF-", "ascii");
+const uploadTokens = new Map();
 const requiredFields = { first: 1, last: 1, full_name: 2, gender: 1, birth_date: 10, marital_status: 1, blood_group: 1, phone: 7, position: 2 };
 const nameFields = ["first", "middle", "last", "full_name", "emergency_name", "account_holder"];
 const namePattern = /^[\p{L}\p{M}][\p{L}\p{M}\s.'-]*$/u;
@@ -82,6 +88,82 @@ function imageType(bytes) {
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return "image/jpeg";
   if (bytes.toString("ascii", 0, 4) === "RIFF" && bytes.toString("ascii", 8, 12) === "WEBP") return "image/webp";
   return "";
+}
+
+function documentMimeType(bytes) {
+  const img = imageType(bytes);
+  if (img) return img;
+  if (bytes.length >= 5 && bytes.subarray(0, 5).equals(pdfSignature)) return "application/pdf";
+  return "";
+}
+
+function cleanFileName(value, fallback) {
+  if (typeof value !== "string") return fallback;
+  const base = value.split(/[\\/]/).pop()?.replace(/[^\w.\- ()]/g, "_").trim() ?? "";
+  return base ? base.slice(0, 120) : fallback;
+}
+
+function pruneUploadTokens() {
+  const now = Date.now();
+  for (const [id, entry] of uploadTokens.entries()) {
+    if (entry.expiresAt <= now) uploadTokens.delete(id);
+  }
+}
+
+function verifyUploadToken(id, header) {
+  pruneUploadTokens();
+  const entry = uploadTokens.get(id);
+  return Boolean(entry && typeof header === "string" && header === entry.token && entry.expiresAt > Date.now());
+}
+
+async function documentBody(request, docType) {
+  const contentType = request.headers["content-type"] ?? "";
+  if (!/^multipart\/form-data\s*;/i.test(contentType)) {
+    throw new ApiError(415, "Upload a document file.");
+  }
+  const body = await readBody(request, documentLimit + 32 * 1024);
+  let form;
+  try {
+    form = await new Response(body, { headers: { "Content-Type": contentType } }).formData();
+  } catch {
+    throw new ApiError(400, "The document upload was incomplete. Please try again.");
+  }
+  const file = form.get("file");
+  if (!file || typeof file === "string" || !file.size) {
+    throw new ApiError(400, "Choose a file to upload.");
+  }
+  if (file.size > documentLimit) throw new ApiError(413, "Choose a file under 3 MB.");
+  const bytes = Buffer.from(await file.arrayBuffer());
+  const mimeType = documentMimeType(bytes);
+  if (!mimeType) throw new ApiError(400, "Choose a JPEG, PNG, WebP image or PDF file.");
+  return {
+    file_name: cleanFileName(file.name, `${docType}.${mimeType === "application/pdf" ? "pdf" : "jpg"}`),
+    mime_type: mimeType,
+    file_data: "\\x" + bytes.toString("hex"),
+  };
+}
+
+async function photoOnlyBody(request) {
+  const contentType = request.headers["content-type"] ?? "";
+  if (!/^multipart\/form-data\s*;/i.test(contentType)) {
+    throw new ApiError(415, "Upload a photograph.");
+  }
+  const body = await readBody(request, photoLimit + 32 * 1024);
+  let form;
+  try {
+    form = await new Response(body, { headers: { "Content-Type": contentType } }).formData();
+  } catch {
+    throw new ApiError(400, "The photograph upload was incomplete. Please try again.");
+  }
+  const photo = form.get("photo");
+  if (!photo || typeof photo === "string" || !photo.size) {
+    throw new ApiError(400, "Choose a photograph to upload.");
+  }
+  if (photo.size > photoLimit) throw new ApiError(413, "Choose a photograph under 2 MB.");
+  const bytes = Buffer.from(await photo.arrayBuffer());
+  const photoType = imageType(bytes);
+  if (!photoType) throw new ApiError(400, "Choose a JPEG, PNG, or WebP photograph.");
+  return { photo_type: photoType, photo_data: "\\x" + bytes.toString("hex") };
 }
 
 function validateDetails(values) {
@@ -240,7 +322,19 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
     if (!application) throw new ApiError(404, "Application not found.");
     if (!photoOnly) {
       const { photo_type, ...details } = application;
-      return reply(response, 200, { application: { ...details, hasPhoto: Boolean(photo_type) } });
+      let documents = [];
+      try {
+        const docsQuery = new URLSearchParams({
+          application_id: `eq.${id}`,
+          select: "doc_type,file_name,mime_type,uploaded_at",
+          order: "doc_type.asc",
+        });
+        const { response: docsRes, data: docsData } = await supabase(`${documentsTable}?${docsQuery}`, { token });
+        if (docsRes.ok && Array.isArray(docsData)) documents = docsData;
+      } catch {
+        // Documents table may not be provisioned yet
+      }
+      return reply(response, 200, { application: { ...details, hasPhoto: Boolean(photo_type), documents } });
     }
     const hex = application.photo_data;
     if (typeof hex !== "string" || !/^\\x(?:[a-f0-9]{2})+$/i.test(hex) || hex.length > photoLimit * 2 + 2) {
@@ -292,6 +386,130 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
     return reply(response, 200, { application: { ...details, hasPhoto: Boolean(photo_type) } });
   }
 
+  async function updatePhoto(request, response, id) {
+    const { token } = await requireSession(request);
+    const body = await photoOnlyBody(request);
+    const query = new URLSearchParams({ id: `eq.${id}`, select: "id,photo_type" });
+    const { response: upstream, data } = await supabase(`${applications}?${query}`, {
+      token,
+      method: "PATCH",
+      body,
+      prefer: "return=representation",
+    });
+    if (upstream.status === 403 || data?.code === "42501") {
+      throw new ApiError(403, "Photo update permission is not enabled in Supabase yet. Run the updated SQL grant.");
+    }
+    if (!upstream.ok || !Array.isArray(data)) {
+      throw new ApiError(502, "Could not update the photograph. Try again shortly.");
+    }
+    if (!data.length) throw new ApiError(404, "Application not found.");
+    return reply(response, 200, { hasPhoto: true });
+  }
+
+  async function readDocument(request, response, id, docType) {
+    const { token } = await requireSession(request);
+    const query = new URLSearchParams({
+      application_id: `eq.${id}`,
+      doc_type: `eq.${docType}`,
+      limit: "1",
+      select: "file_name,mime_type,file_data",
+    });
+    const { response: upstream, data } = await supabase(`${documentsTable}?${query}`, { token });
+    if (upstream.status === 404 || data?.code === "PGRST205") {
+      throw new ApiError(404, "Document storage is not set up in Supabase yet.");
+    }
+    if (!upstream.ok || !Array.isArray(data)) {
+      throw new ApiError(502, "Could not load the document.");
+    }
+    const doc = data[0];
+    if (!doc) throw new ApiError(404, "Document not found.");
+    const hex = doc.file_data;
+    if (typeof hex !== "string" || !/^\\x(?:[a-f0-9]{2})+$/i.test(hex) || hex.length > documentLimit * 2 + 2) {
+      throw new ApiError(404, "Document not found.");
+    }
+    const bytes = Buffer.from(hex.slice(2), "hex");
+    const contentType = documentMimeType(bytes);
+    if (!contentType || contentType !== doc.mime_type) throw new ApiError(404, "Document not found.");
+    const safeName = cleanFileName(doc.file_name, docType).replace(/"/g, "");
+    response.writeHead(200, {
+      "Content-Type": contentType,
+      "Content-Length": bytes.length,
+      "Content-Disposition": `inline; filename="${safeName}"`,
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "same-origin",
+      "Content-Security-Policy": "default-src 'none'",
+    });
+    response.end(bytes);
+  }
+
+  async function saveDocument(request, response, id, docType, isPublicUpload) {
+    let token;
+    if (isPublicUpload) {
+      if (!verifyUploadToken(id, request.headers["x-upload-token"])) {
+        throw new ApiError(403, "Upload session expired. Contact HR to attach documents.");
+      }
+    } else {
+      ({ token } = await requireSession(request));
+    }
+    const payload = await documentBody(request, docType);
+    const body = { application_id: id, doc_type: docType, ...payload, uploaded_at: new Date().toISOString() };
+    const query = new URLSearchParams({ on_conflict: "application_id,doc_type" });
+    const { response: upstream, data } = await supabase(
+      isPublicUpload ? documentsTable : `${documentsTable}?${query}`,
+      {
+        token,
+        method: "POST",
+        body,
+        prefer: isPublicUpload ? "return=minimal" : "resolution=merge-duplicates,return=representation",
+      },
+    );
+    if (upstream.status === 404 || data?.code === "PGRST205") {
+      throw new ApiError(503, "Document storage table is not set up in Supabase yet. Run the SQL to enable uploads.");
+    }
+    if (upstream.status === 403 || data?.code === "42501") {
+      throw new ApiError(403, "Document upload permission is not enabled in Supabase yet.");
+    }
+    if (!upstream.ok) {
+      throw new ApiError(502, "Could not save the document. Try again shortly.");
+    }
+    const saved = Array.isArray(data) ? data[0] : null;
+    return reply(response, 200, {
+      document: saved
+        ? {
+            doc_type: saved.doc_type,
+            file_name: saved.file_name,
+            mime_type: saved.mime_type,
+            uploaded_at: saved.uploaded_at,
+          }
+        : {
+            doc_type: docType,
+            file_name: payload.file_name,
+            mime_type: payload.mime_type,
+            uploaded_at: body.uploaded_at,
+          },
+    });
+  }
+
+  async function deleteDocument(request, response, id, docType) {
+    const { token } = await requireSession(request);
+    const query = new URLSearchParams({
+      application_id: `eq.${id}`,
+      doc_type: `eq.${docType}`,
+      select: "id",
+    });
+    const { response: upstream, data } = await supabase(`${documentsTable}?${query}`, {
+      token,
+      method: "DELETE",
+      prefer: "return=representation",
+    });
+    if (upstream.status === 403 || data?.code === "42501") {
+      throw new ApiError(403, "Document delete permission is not enabled in Supabase yet.");
+    }
+    if (!upstream.ok) throw new ApiError(502, "Could not remove the document.");
+    return reply(response, 200, { deleted: true, doc_type: docType });
+  }
+
   async function deleteApplication(request, response, id) {
     const { token } = await requireSession(request);
     const query = new URLSearchParams({ id: `eq.${id}`, select: "id" });
@@ -319,9 +537,25 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
       if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method) && request.headers.origin !== origin) {
         throw new ApiError(403, "Open the portal from its configured address.");
       }
+      const docRoute = documentPath.exec(path);
+      if (docRoute && request.method === "GET") {
+        return await readDocument(request, response, docRoute[1], docRoute[2]);
+      }
+      if (docRoute && request.method === "PUT") {
+        return await saveDocument(request, response, docRoute[1], docRoute[2], false);
+      }
+      if (docRoute && request.method === "POST") {
+        return await saveDocument(request, response, docRoute[1], docRoute[2], true);
+      }
+      if (docRoute && request.method === "DELETE") {
+        return await deleteDocument(request, response, docRoute[1], docRoute[2]);
+      }
       const application = applicationPath.exec(path);
       if (application && request.method === "GET") {
         return await readApplication(request, response, application[1], Boolean(application[2]));
+      }
+      if (application && application[2] && request.method === "PUT") {
+        return await updatePhoto(request, response, application[1]);
       }
       if (application && !application[2] && request.method === "PATCH") {
         return await updateApplication(request, response, application[1]);
@@ -458,28 +692,45 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
           const query = new URLSearchParams({
             select: projection,
             order: "submitted_at.desc,id.desc",
-            limit: "201",
+            limit: "501",
           });
           const { response: upstream, data } = await supabase(`${applications}?${query}`, { token });
           if (!upstream.ok || !Array.isArray(data)) {
             throw new ApiError(502, "The application table is unavailable. Contact the portal administrator.");
           }
-          return reply(response, 200, { applications: data.slice(0, 200), hasMore: data.length > 200 });
+          return reply(response, 200, { applications: data.slice(0, 500), hasMore: data.length > 500 });
         }
         case `POST ${apiPrefix}/applications`: {
           const body = await applicationBody(request);
-          const { response: upstream, data } = await supabase(applications, {
+          const newId = randomUUID();
+          let { response: upstream, data } = await supabase(applications, {
             method: "POST",
-            body,
+            body: { id: newId, ...body },
             prefer: "return=minimal",
           });
+          let assignedId = newId;
+          // Fallback if anon doesn't have INSERT grant on id column yet
+          if (!upstream.ok && data?.code === "42501") {
+            assignedId = "";
+            ({ response: upstream, data } = await supabase(applications, {
+              method: "POST",
+              body,
+              prefer: "return=minimal",
+            }));
+          }
           if (!upstream.ok) {
             if (["PGRST205", "PGRST204", "42501"].includes(data?.code)) {
               throw new ApiError(503, "Application storage is being set up. Contact HR before submitting.");
             }
             throw new ApiError(502, "The application could not be saved. Try again shortly.");
           }
-          return reply(response, 201, { submitted: true });
+          let uploadToken = "";
+          if (assignedId) {
+            pruneUploadTokens();
+            uploadToken = randomBytes(24).toString("base64url");
+            uploadTokens.set(assignedId, { token: uploadToken, expiresAt: Date.now() + 15 * 60 * 1000 });
+          }
+          return reply(response, 201, { submitted: true, id: assignedId || null, uploadToken: uploadToken || null });
         }
         default:
           return reply(response, 404, { error: "API endpoint not found." });
