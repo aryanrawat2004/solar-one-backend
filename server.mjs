@@ -260,15 +260,75 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
     response.end(bytes);
   }
 
+  async function updateApplication(request, response, id) {
+    const { token } = await requireSession(request);
+    const input = await jsonBody(request);
+    const rawDetails = input.details && typeof input.details === "object" && !Array.isArray(input.details)
+      ? input.details
+      : input;
+    const values = validateDetails(rawDetails);
+    const { full_name, phone, position } = values;
+    const query = new URLSearchParams({
+      id: `eq.${id}`,
+      select: `${projection},details,photo_type`,
+    });
+    const { response: upstream, data } = await supabase(`${applications}?${query}`, {
+      token,
+      method: "PATCH",
+      body: { full_name, phone, position, details: values },
+      prefer: "return=representation",
+    });
+    if (upstream.status === 403 || data?.code === "42501") {
+      throw new ApiError(403, "Update permission is not enabled in Supabase yet. Add the HR UPDATE policy to enable editing.");
+    }
+    if (!upstream.ok || !Array.isArray(data)) {
+      throw new ApiError(502, "The application could not be updated. Try again shortly.");
+    }
+    const updated = data[0];
+    if (!updated) {
+      throw new ApiError(404, "Application not found or update permission is not enabled in Supabase.");
+    }
+    const { photo_type, ...details } = updated;
+    return reply(response, 200, { application: { ...details, hasPhoto: Boolean(photo_type) } });
+  }
+
+  async function deleteApplication(request, response, id) {
+    const { token } = await requireSession(request);
+    const query = new URLSearchParams({ id: `eq.${id}`, select: "id" });
+    const { response: upstream, data } = await supabase(`${applications}?${query}`, {
+      token,
+      method: "DELETE",
+      prefer: "return=representation",
+    });
+    if (upstream.status === 403 || data?.code === "42501") {
+      throw new ApiError(403, "Delete permission is not enabled in Supabase yet. Add the HR DELETE policy to enable deleting.");
+    }
+    if (!upstream.ok || !Array.isArray(data)) {
+      throw new ApiError(502, "The application could not be deleted. Try again shortly.");
+    }
+    if (!data.length) {
+      throw new ApiError(404, "Application not found or delete permission is not enabled in Supabase.");
+    }
+    return reply(response, 200, { deleted: true, id });
+  }
+
   return createServer(async (request, response) => {
     try {
       const path = new URL(request.url, "http://localhost").pathname;
       const route = `${request.method} ${path}`;
-      if (request.method === "POST" && request.headers.origin !== origin) {
+      if (["POST", "PUT", "PATCH", "DELETE"].includes(request.method) && request.headers.origin !== origin) {
         throw new ApiError(403, "Open the portal from its configured address.");
       }
-      const application = request.method === "GET" && applicationPath.exec(path);
-      if (application) return await readApplication(request, response, application[1], Boolean(application[2]));
+      const application = applicationPath.exec(path);
+      if (application && request.method === "GET") {
+        return await readApplication(request, response, application[1], Boolean(application[2]));
+      }
+      if (application && !application[2] && request.method === "PATCH") {
+        return await updateApplication(request, response, application[1]);
+      }
+      if (application && !application[2] && request.method === "DELETE") {
+        return await deleteApplication(request, response, application[1]);
+      }
       switch (route) {
         case `GET ${apiPrefix}/health`: {
           const { response: upstream } = await supabase("/auth/v1/settings");
