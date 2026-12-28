@@ -405,18 +405,66 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
           }
           return reply(response, 200, { applications: rows });
         }
+        case `POST ${apiPrefix}/applications/import`: {
+          const { token } = await requireSession(request);
+          if (request.headers["content-type"]?.split(";")[0].trim() !== "application/json") {
+            throw new ApiError(415, "Send a JSON request.");
+          }
+          const input = jsonObject((await readBody(request, 1024 * 1024)).toString("utf8"));
+          if (!Array.isArray(input.rows) || !input.rows.length) {
+            throw new ApiError(400, "Include at least one employee row to import.");
+          }
+          if (input.rows.length > 500) {
+            throw new ApiError(400, "Import up to 500 employees at a time.");
+          }
+          const records = input.rows.map((raw, index) => {
+            try {
+              const values = validateDetails(raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {});
+              const { full_name, phone, position } = values;
+              return { full_name, phone, position, details: values };
+            } catch (error) {
+              const message = error instanceof ApiError ? error.message : "Invalid row values.";
+              throw new ApiError(400, `Row ${index + 1}: ${message}`);
+            }
+          });
+          const { response: upstream, data } = await supabase(applications, {
+            token,
+            method: "POST",
+            body: records,
+            prefer: "return=representation",
+          });
+          if (upstream.status === 403 || data?.code === "42501") {
+            throw new ApiError(403, "Bulk import permission is not enabled in Supabase yet. Add the HR INSERT policy.");
+          }
+          if (data?.code === "23502") {
+            throw new ApiError(400, "Supabase requires photo_data/photo_type to be nullable for Excel import without photos.");
+          }
+          if (!upstream.ok || !Array.isArray(data)) {
+            throw new ApiError(502, "Could not import employees right now. Try again shortly.");
+          }
+          return reply(response, 201, {
+            imported: data.length,
+            applications: data.map(({ id, full_name, phone, position, submitted_at }) => ({
+              id,
+              full_name,
+              phone,
+              position,
+              submitted_at,
+            })),
+          });
+        }
         case `GET ${apiPrefix}/applications`: {
           const { token } = await requireSession(request);
           const query = new URLSearchParams({
             select: projection,
             order: "submitted_at.desc,id.desc",
-            limit: "51",
+            limit: "201",
           });
           const { response: upstream, data } = await supabase(`${applications}?${query}`, { token });
           if (!upstream.ok || !Array.isArray(data)) {
             throw new ApiError(502, "The application table is unavailable. Contact the portal administrator.");
           }
-          return reply(response, 200, { applications: data.slice(0, 50), hasMore: data.length > 50 });
+          return reply(response, 200, { applications: data.slice(0, 200), hasMore: data.length > 200 });
         }
         case `POST ${apiPrefix}/applications`: {
           const body = await applicationBody(request);
