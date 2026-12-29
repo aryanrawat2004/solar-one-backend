@@ -242,7 +242,7 @@ function portalUser(user) {
   return { id: user.id, email: user.email, role };
 }
 
-export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fetch }) {
+export function createApi({ supabaseUrl, publishableKey, documentSecretKey, appOrigin, fetcher = fetch }) {
   const origin = new URL(appOrigin).origin;
   const secureCookie = origin.startsWith("https:");
   const configured =
@@ -253,16 +253,19 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
     return `${sessionName}=${encodeURIComponent(token)}; Path=${apiPrefix}; HttpOnly; SameSite=Lax; Max-Age=${maxAge}${secureCookie ? "; Secure" : ""}`;
   }
 
-  async function supabase(path, { token, method = "GET", body, prefer } = {}) {
+  async function supabase(path, { token, method = "GET", body, prefer, privateDocumentWrite = false } = {}) {
     if (!configured) throw new ApiError(503, "The backend needs its Supabase URL and publishable key.");
+    if (privateDocumentWrite && (path !== documentsTable || method !== "POST" || token || !/^sb_secret_[A-Za-z0-9_-]+$/.test(documentSecretKey ?? ""))) {
+      throw new ApiError(503, "Secure document upload is not configured. Contact HR to attach documents to your saved record.");
+    }
     let response;
     try {
       response = await fetcher(new URL(path, supabaseUrl), {
         method,
         redirect: "error",
-        signal: AbortSignal.timeout(body?.photo_data ? 20000 : 8000),
+        signal: AbortSignal.timeout(body?.photo_data || body?.file_data ? 30000 : 8000),
         headers: {
-          apikey: publishableKey,
+          apikey: privateDocumentWrite ? documentSecretKey : publishableKey,
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
           ...(body ? { "Content-Type": "application/json" } : {}),
           ...(prefer ? { Prefer: prefer } : {}),
@@ -459,6 +462,7 @@ export function createApi({ supabaseUrl, publishableKey, appOrigin, fetcher = fe
       isPublicUpload ? documentsTable : `${documentsTable}?${query}`,
       {
         token,
+        privateDocumentWrite: isPublicUpload,
         method: "POST",
         body,
         prefer: isPublicUpload ? "return=minimal" : "resolution=merge-duplicates,return=representation",
@@ -748,6 +752,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   createApi({
     supabaseUrl: process.env.SUPABASE_URL,
     publishableKey: process.env.SUPABASE_PUBLISHABLE_KEY,
+    documentSecretKey: process.env.SUPABASE_DOCUMENT_SECRET_KEY,
     appOrigin: process.env.APP_ORIGIN ?? "http://localhost:8080",
   }).listen(port, host, () => console.log(`Solar One API listening on http://${host}:${port}`));
 }
