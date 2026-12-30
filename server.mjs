@@ -1,5 +1,5 @@
 import { createServer } from "node:http";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 const apiPrefix = "/api/solar-one";
@@ -11,7 +11,7 @@ const bodyLimit = 8192;
 const photoLimit = 2 * 1024 * 1024;
 const documentLimit = 3 * 1024 * 1024;
 const applicationPath = /^\/api\/solar-one\/applications\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(\/photo)?$/i;
-const documentPath = /^\/api\/solar-one\/applications\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\/documents\/(marksheet_10|marksheet_12|aadhaar_front|aadhaar_back|pan_card)$/i;
+const documentPath = /^\/api\/solar-one\/applications\/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\/documents\/(marksheet_10|marksheet_12|aadhaar_front|aadhaar_back|pan_card|other_[0-9a-f]{64})$/i;
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
 const pdfSignature = Buffer.from("%PDF-", "ascii");
 const uploadTokens = new Map();
@@ -449,6 +449,7 @@ export function createApi({ supabaseUrl, publishableKey, documentSecretKey, appO
   async function saveDocument(request, response, id, docType, isPublicUpload) {
     let token;
     if (isPublicUpload) {
+      if (docType.toLowerCase().startsWith("other_")) throw new ApiError(403, "Additional documents can only be uploaded by HR.");
       if (!verifyUploadToken(id, request.headers["x-upload-token"])) {
         throw new ApiError(403, "Upload session expired. Contact HR to attach documents.");
       }
@@ -456,6 +457,10 @@ export function createApi({ supabaseUrl, publishableKey, documentSecretKey, appO
       ({ token } = await requireSession(request));
     }
     const payload = await documentBody(request, docType);
+    if (docType.toLowerCase().startsWith("other_")) {
+      const expected = "other_" + createHash("sha256").update(Buffer.from(payload.file_data.slice(2), "hex")).digest("hex");
+      if (docType !== expected) throw new ApiError(400, "Additional document checksum did not match.");
+    }
     const body = { application_id: id, doc_type: docType, ...payload, uploaded_at: new Date().toISOString() };
     const query = new URLSearchParams({ on_conflict: "application_id,doc_type" });
     const { response: upstream, data } = await supabase(
@@ -465,7 +470,7 @@ export function createApi({ supabaseUrl, publishableKey, documentSecretKey, appO
         privateDocumentWrite: isPublicUpload,
         method: "POST",
         body,
-        prefer: isPublicUpload ? "return=minimal" : "resolution=merge-duplicates,return=representation",
+        prefer: isPublicUpload ? "return=minimal" : docType.toLowerCase().startsWith("other_") ? "resolution=ignore-duplicates,return=representation" : "resolution=merge-duplicates,return=representation",
       },
     );
     if (upstream.status === 404 || data?.code === "PGRST205") {
@@ -475,6 +480,7 @@ export function createApi({ supabaseUrl, publishableKey, documentSecretKey, appO
       throw new ApiError(403, "Document upload permission is not enabled in Supabase yet.");
     }
     if (!upstream.ok) {
+      if (docType.toLowerCase().startsWith("other_") && data?.code === "23514") throw new ApiError(503, "Additional document storage is not enabled in Supabase yet. Apply the updated document type constraint.");
       throw new ApiError(502, "Could not save the document. Try again shortly.");
     }
     const saved = Array.isArray(data) ? data[0] : null;
